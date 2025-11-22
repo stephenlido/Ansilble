@@ -1,0 +1,14 @@
+- hosts: all
+  become: yes
+  roles:
+    - k8s
+
+- hosts: master
+  become: yes
+  tasks:
+    - name: Wait for kubeadm init to finish (if just ran)
+      wait_for:
+        path: /etc/kubernetes/admin.conf
+        state: present
+        timeout: 600
+      when: ansible_hostname == groups['master'][0]

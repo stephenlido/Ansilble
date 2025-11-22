@@ -1,0 +1,6 @@
+---
+# Handlers for role k8s
+- name: restart containerd
+  service:
+    name: containerd
+    state: restarted

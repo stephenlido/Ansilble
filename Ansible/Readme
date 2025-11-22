@@ -1,0 +1,36 @@
+How to run (step-by-step)
+
+Put the files in the directory structure (inventory + site + roles as shown).
+
+Run the playbook from your control machine (your laptop, or inside Vagrant host):
+
+ansible-playbook -i inventory.ini site.yml
+
+
+The playbook will:
+
+Provision all nodes (install containerd + kube tools).
+
+Run kubeadm init on the master (only if not yet initialized).
+
+Generate join script on master and automatically run it on each worker (only if not already joined).
+
+Apply Calico manifest on the master.
+
+Verify:
+
+ssh vagrant@192.168.56.10 -i ~/.vagrant.d/insecure_private_key
+kubectl get nodes -o wide
+kubectl get pods -n kube-system -o wide
+
+Notes / Production considerations
+
+The playbook uses --ignore-preflight-errors=all in the generated join script and kubeadm init uses --ignore-preflight-errors=all only for join script. This helps in lab environments to bypass transient preflight issues. For stricter production, remove ignore flags.
+
+The inventory uses the Vagrant insecure private key path; when running on a separate control machine update ansible_ssh_private_key_file.
+
+The playbook waits for /etc/kubernetes/admin.conf presence for master readiness; increase timeouts if your environment is slow.
+
+The playbook pre-configures containerd to use pause:3.9 to match kubeadm recommendations.
+
+If you want RBAC-based automation or more advanced HA control-planes, we can extend the playbook to manage cert SANs, multiple masters, or use kubeadm config files.

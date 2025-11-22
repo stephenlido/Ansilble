@@ -1,0 +1,267 @@
+---
+# roles/k8s/tasks/main.yml
+# Single role implementing the full flow.
+
+- name: Ensure apt cache is up to date
+  apt:
+    update_cache: yes
+    cache_valid_time: 3600
+
+# -------------------------
+# Disable swap & kernel setup
+# -------------------------
+- name: Disable swap immediately
+  command: swapoff -a
+  changed_when: false
+
+- name: Comment out swap in fstab
+  replace:
+    path: /etc/fstab
+    regexp: '(^.*\s+swap\s+.*$)'
+    replace: '# \\1'
+  register: fstab_replace
+  changed_when: fstab_replace.changed
+
+- name: Ensure kernel modules are loaded at boot
+  copy:
+    dest: /etc/modules-load.d/k8s.conf
+    content: |
+      overlay
+      br_netfilter
+    mode: '0644'
+
+- name: Load overlay module
+  modprobe:
+    name: overlay
+
+- name: Load br_netfilter module
+  modprobe:
+    name: br_netfilter
+
+- name: Set sysctl params for k8s
+  copy:
+    dest: /etc/sysctl.d/99-k8s.conf
+    content: |
+      net.bridge.bridge-nf-call-ip6tables = 1
+      net.bridge.bridge-nf-call-iptables = 1
+      net.ipv4.ip_forward = 1
+    mode: '0644'
+
+- name: Reload sysctl
+  command: sysctl --system
+
+# -------------------------
+# Install containerd
+# -------------------------
+- name: Install prerequisites for containerd
+  apt:
+    name:
+      - apt-transport-https
+      - ca-certificates
+      - curl
+      - gnupg
+      - lsb-release
+    state: present
+
+- name: Install containerd package
+  apt:
+    name: containerd
+    state: latest
+    update_cache: yes
+
+- name: Ensure /etc/containerd exists
+  file:
+    path: /etc/containerd
+    state: directory
+    mode: '0755'
+
+- name: Generate default containerd config
+  command: containerd config default
+  register: containerd_default
+  changed_when: false
+  failed_when: containerd_default.rc != 0 and containerd_default.rc != 0
+
+- name: Write containerd config (idempotent)
+  copy:
+    dest: /etc/containerd/config.toml
+    content: "{{ containerd_default.stdout }}"
+  register: wrote_containerd
+  when: containerd_default.stdout is defined
+
+- name: Make sure systemd cgroup is enabled in containerd config
+  replace:
+    path: /etc/containerd/config.toml
+    regexp: 'SystemdCgroup = false'
+    replace: 'SystemdCgroup = true'
+  notify: restart containerd
+
+- name: Ensure pause image is set to registry.k8s.io/pause:3.9 in containerd
+  replace:
+    path: /etc/containerd/config.toml
+    regexp: 'registry.k8s.io/pause:3.8'
+    replace: 'registry.k8s.io/pause:3.9'
+  notify: restart containerd
+
+- name: Ensure containerd is enabled and running
+  service:
+    name: containerd
+    enabled: yes
+    state: started
+
+# Ensure CNI dirs exist (Calico install will place files here)
+- name: Ensure CNI and calico directories exist
+  file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+  loop:
+    - /opt/cni/bin
+    - /etc/cni/net.d
+    - /var/lib/cni/networks
+    - /var/lib/calico
+    - /var/run/calico
+
+# -------------------------
+# Install Kubernetes packages
+# -------------------------
+- name: Create apt keyrings directory
+  file:
+    path: /etc/apt/keyrings
+    state: directory
+    mode: '0755'
+
+- name: Add Kubernetes apt key
+  shell: |
+    curl -fsSL https://pkgs.k8s.io/core:/stable:/v1.30/deb/Release.key | gpg --dearmor -o /etc/apt/keyrings/kubernetes-archive-keyring.gpg
+  args:
+    creates: /etc/apt/keyrings/kubernetes-archive-keyring.gpg
+
+- name: Add Kubernetes apt repository
+  copy:
+    dest: /etc/apt/sources.list.d/kubernetes.list
+    content: 'deb [signed-by=/etc/apt/keyrings/kubernetes-archive-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v1.30/deb/ /'
+    mode: '0644'
+
+- name: apt update after adding k8s repo
+  apt:
+    update_cache: yes
+
+- name: Install kubelet, kubeadm and kubectl
+  apt:
+    name:
+      - kubelet
+      - kubeadm
+      - kubectl
+    state: present
+    update_cache: yes
+
+- name: Hold Kubernetes packages to prevent automatic upgrades
+  apt:
+    name: "{{ item }}"
+    state: hold
+  loop:
+    - kubelet
+    - kubeadm
+    - kubectl
+
+# -------------------------
+# MASTER: kubeadm init (runs only if master not initialized)
+# -------------------------
+- name: Check if master is already initialized
+  stat:
+    path: /etc/kubernetes/admin.conf
+  register: kube_admin_conf
+
+- name: Initialize Kubernetes control plane on master
+  shell: |
+    kubeadm init --apiserver-advertise-address={{ ansible_host }} --pod-network-cidr=192.168.0.0/16 --ignore-preflight-errors=all
+  when:
+    - inventory_hostname in groups['master']
+    - not kube_admin_conf.stat.exists
+  register: kubeadm_init
+  args:
+    creates: /etc/kubernetes/admin.conf
+
+- name: Copy kubeconfig to vagrant user (master)
+  copy:
+    src: /etc/kubernetes/admin.conf
+    dest: /home/vagrant/.kube/config
+    remote_src: yes
+    owner: vagrant
+    group: vagrant
+    mode: '0644'
+  when: inventory_hostname in groups['master']
+
+- name: Generate join command on master and write to /tmp/kube_join.sh
+  shell: kubeadm token create --print-join-command
+  register: kube_join_cmd
+  when:
+    - inventory_hostname in groups['master']
+    - kube_admin_conf.stat.exists
+  changed_when: false
+
+- name: Save join command to a file on master
+  copy:
+    content: |
+      #!/bin/bash
+      set -euo pipefail
+      {{ kube_join_cmd.stdout }} --ignore-preflight-errors=all
+    dest: /tmp/kube_join.sh
+    mode: '0755'
+  when:
+    - inventory_hostname in groups['master']
+    - kube_join_cmd is defined
+
+# -------------------------
+# WORKERS: join cluster (if not already joined)
+# -------------------------
+- name: Check if node is already registered on master
+  shell: |
+    kubectl get nodes -o name || true
+  delegate_to: "{{ groups['master'][0] }}"
+  register: current_nodes
+  changed_when: false
+
+- name: Determine if this worker is already joined
+  set_fact:
+    already_joined: "{{ ('node/' + inventory_hostname) in current_nodes.stdout_lines | default([]) }}"
+  when: inventory_hostname in groups['workers']
+
+- name: Fetch join script from master to control machine
+  fetch:
+    src: /tmp/kube_join.sh
+    dest: /tmp/kube_join_{{ inventory_hostname }}.sh
+    flat: yes
+  delegate_to: "{{ groups['master'][0] }}"
+  when:
+    - inventory_hostname in groups['workers']
+    - kube_join_cmd is defined
+
+- name: Copy join script from control machine to worker
+  copy:
+    src: /tmp/kube_join_{{ inventory_hostname }}.sh
+    dest: /tmp/kube_join.sh
+    mode: '0755'
+  when:
+    - inventory_hostname in groups['workers']
+    - kube_join_cmd is defined
+
+- name: Run kubeadm join on worker (idempotent, creates /etc/kubernetes/kubelet.conf)
+  shell: |
+    sudo /tmp/kube_join.sh
+  args:
+    creates: /etc/kubernetes/kubelet.conf
+  when:
+    - inventory_hostname in groups['workers']
+    - not already_joined
+
+# -------------------------
+# Apply Calico on master (idempotent)
+# -------------------------
+- name: Apply Calico manifest on master
+  shell: kubectl apply -f https://raw.githubusercontent.com/projectcalico/calico/v3.27.2/manifests/calico.yaml
+  when: inventory_hostname in groups['master']
+  register: calico_apply
+  changed_when: "'configured' in calico_apply.stdout or calico_apply.rc == 0"
